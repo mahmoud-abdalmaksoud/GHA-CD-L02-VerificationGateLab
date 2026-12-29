@@ -31,10 +31,23 @@ public sealed class ReadinessHealthCheck : IHealthCheck
         HealthCheckContext context,
         CancellationToken cancellationToken = default)
     {
-        // TODO (Milestone 1): Replace this naive placeholder implementation.
-        // Currently it always returns Healthy even if SIMULATE_DEP_DOWN=true or during STARTUP_DELAY_SECONDS!
-        _ = _store;
-        _ = _configuration;
-        return Task.FromResult(HealthCheckResult.Healthy("PLACEHOLDER: Readiness check not yet implemented."));
+        if (int.TryParse(_configuration["STARTUP_DELAY_SECONDS"], out var startupDelaySeconds) &&
+            startupDelaySeconds > 0 &&
+            (DateTimeOffset.UtcNow - _store.StartedAtUtc).TotalSeconds < startupDelaySeconds)
+        {
+            return Task.FromResult(HealthCheckResult.Unhealthy("Application is still initializing."));
+        }
+
+        if (string.Equals(_configuration["SIMULATE_DEP_DOWN"], "true", StringComparison.OrdinalIgnoreCase))
+        {
+            return Task.FromResult(HealthCheckResult.Unhealthy("Simulated backing dependency is unavailable."));
+        }
+
+        if (_store.GetEvents().Count == 0)
+        {
+            return Task.FromResult(HealthCheckResult.Unhealthy("Catalog store is empty."));
+        }
+
+        return Task.FromResult(HealthCheckResult.Healthy("TicketFlow API is ready to serve traffic."));
     }
 }

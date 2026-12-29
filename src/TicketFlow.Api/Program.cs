@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using TicketFlow.Api.Health;
 using TicketFlow.Api.Models;
 using TicketFlow.Api.Services;
@@ -8,11 +11,8 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<TicketCatalogStore>();
 builder.Services.AddSingleton<RequestMetricsTracker>();
 
-// TODO (Milestone 1):
-// Register differentiated health checks with tags:
-// - "live": fast process self-check (no external dependencies)
-// - "ready": ReadinessHealthCheck tagged with "ready"
 builder.Services.AddHealthChecks()
+    .AddCheck("liveness", () => HealthCheckResult.Healthy("Process is alive."), tags: ["live"])
     .AddCheck<ReadinessHealthCheck>("readiness", tags: ["ready"]);
 
 var app = builder.Build();
@@ -71,15 +71,37 @@ app.MapPost("/api/reservations", (ReservationRequest request, TicketCatalogStore
 
 app.MapGet("/api/reservations", (TicketCatalogStore store) => Results.Ok(store.GetRecentReservations()));
 
-// Starter naive health endpoint (intentionally incomplete for Lesson 02 Milestone 1!)
-// TODO (Milestone 1):
-// 1. Expose /health/live  (Predicate = check => check.Tags.Contains("live")) returning JSON { status, checks, timestampUtc }
-// 2. Expose /health/ready (Predicate = check => check.Tags.Contains("ready")) returning JSON { status, checks, timestampUtc } with HTTP 503 when Unhealthy
-// 3. Expose /metrics      returning RequestMetricsTracker.GetSnapshot(appVersion, appEnv) as JSON
-app.MapGet("/health/ready", () => Results.Ok(new
+// Differentiated health probes and metrics baseline endpoint (Milestone 1)
+static Task WriteHealthJsonResponse(HttpContext context, HealthReport report)
 {
-    status = "Healthy",
-    warning = "TODO (Milestone 1): Naive endpoint - always returns 200 Healthy!"
-}));
+    context.Response.ContentType = "application/json";
+    var payload = new
+    {
+        status = report.Status.ToString(),
+        checks = report.Entries.Select(entry => new
+        {
+            name = entry.Key,
+            status = entry.Value.Status.ToString(),
+            description = entry.Value.Description
+        }),
+        timestampUtc = DateTimeOffset.UtcNow
+    };
+    return context.Response.WriteAsync(JsonSerializer.Serialize(payload));
+}
+
+app.MapHealthChecks("/health/live", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("live"),
+    ResponseWriter = WriteHealthJsonResponse
+});
+
+app.MapHealthChecks("/health/ready", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("ready"),
+    ResponseWriter = WriteHealthJsonResponse
+});
+
+app.MapGet("/metrics", (RequestMetricsTracker tracker) =>
+    Results.Ok(tracker.GetSnapshot(appVersion, appEnv)));
 
 app.Run();
