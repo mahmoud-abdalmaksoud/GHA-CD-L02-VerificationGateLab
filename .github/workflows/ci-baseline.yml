@@ -1,0 +1,108 @@
+name: CI Baseline (Build, Push Immutable Digests & Release)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'SemVer release tag (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "owner_lc=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run API unit tests
+        run: dotnet test tests/TicketFlow.UnitTests/TicketFlow.UnitTests.csproj -c Release
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push TicketFlow API image
+        id: build-api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: src/TicketFlow.Api/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner_lc }}/ticketflow-l02-api:${{ steps.meta.outputs.tag }}
+
+      - name: Build and push TicketFlow Angular Web image
+        id: build-web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: src/ticketflow-web/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner_lc }}/ticketflow-l02-web:${{ steps.meta.outputs.tag }}
+
+      - name: Generate immutable release-manifest.json
+        run: |
+          cat <<EOF > release-manifest.json
+          {
+            "releaseTag": "${{ steps.meta.outputs.tag }}",
+            "gitSha": "${{ github.sha }}",
+            "apiImage": "ghcr.io/${{ steps.meta.outputs.owner_lc }}/ticketflow-l02-api@${{ steps.build-api.outputs.digest }}",
+            "webImage": "ghcr.io/${{ steps.meta.outputs.owner_lc }}/ticketflow-l02-web@${{ steps.build-web.outputs.digest }}",
+            "builtAtUtc": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          }
+          EOF
+          cat release-manifest.json
+
+      - name: Create or update GitHub Release with deployment assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-manifest.json \
+              deploy/docker-compose.deploy.yml \
+              deploy/config/staging.config.json \
+              deploy/scripts/deploy-staging.sh \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-manifest.json \
+              deploy/docker-compose.deploy.yml \
+              deploy/config/staging.config.json \
+              deploy/scripts/deploy-staging.sh \
+              --title "TicketFlow L02 ${TAG}" \
+              --notes "Immutable release built from commit ${GITHUB_SHA}."
+          fi

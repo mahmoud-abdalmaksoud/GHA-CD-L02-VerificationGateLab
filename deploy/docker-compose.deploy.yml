@@ -1,0 +1,21 @@
+services:
+  api:
+    image: ${API_IMAGE}
+    restart: unless-stopped
+    environment:
+      APP_VERSION: "${RELEASE_TAG}"
+      TICKETFLOW_ENV: "STAGING"
+      GIT_SHA: "${GIT_SHA}"
+      SIMULATE_DEP_DOWN: "${SIMULATE_DEP_DOWN:-false}"
+      SIMULATE_LATENCY_MS: "${SIMULATE_LATENCY_MS:-0}"
+      STARTUP_DELAY_SECONDS: "${STARTUP_DELAY_SECONDS:-0}"
+    ports:
+      - "127.0.0.1:5001:8080"
+
+  web:
+    image: ${WEB_IMAGE}
+    restart: unless-stopped
+    volumes:
+      - /opt/ticketflow-l02/config:/usr/share/nginx/html/assets:ro
+    ports:
+      - "127.0.0.1:5101:80"

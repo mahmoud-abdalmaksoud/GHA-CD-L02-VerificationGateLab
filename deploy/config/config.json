@@ -1,0 +1,4 @@
+{
+  "environmentName": "LOCAL-DOCKER",
+  "apiBaseUrl": "/api"
+}

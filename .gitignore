@@ -1,0 +1,16 @@
+bin/
+obj/
+TestResults/
+playwright-artifacts/
+*.user
+*.suo
+.vs/
+.vscode/
+src/ticketflow-web/node_modules/
+src/ticketflow-web/dist/
+src/ticketflow-web/.angular/
+release-assets/
+.env
+*.pem
+*.key
+id_ed25519*

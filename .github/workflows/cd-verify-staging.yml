@@ -1,0 +1,120 @@
+name: CD — Deploy & Verify Staging VPS
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing GitHub Release tag to deploy (e.g. v1.0.0)'
+        required: true
+        type: string
+      simulate_dep_down:
+        description: 'Controlled failure flag: SIMULATE_DEP_DOWN (true/false)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      simulate_latency_ms:
+        description: 'Controlled latency injection in ms (e.g. 0 or 800)'
+        required: false
+        default: '0'
+        type: string
+      startup_delay_seconds:
+        description: 'Simulated startup warmup delay in seconds (e.g. 0 or 10)'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-staging-l02
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      app_url: ${{ steps.meta.outputs.app_url }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Resolve release tag and Staging URL
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="${{ github.event.release.tag_name }}"
+          fi
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_url=${{ vars.STAGING_PUBLIC_URL }}" >> "$GITHUB_OUTPUT"
+
+      - name: Download immutable release assets via gh CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ./release-assets
+          gh release download "${{ steps.meta.outputs.release_tag }}" \
+            --dir ./release-assets \
+            --clobber
+          ls -la ./release-assets
+
+      - name: Configure hardened SSH for Staging VPS
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.STAGING_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ vars.STAGING_SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Copy release assets and deploy containers on Staging VPS
+        env:
+          STAGING_HOST: ${{ vars.STAGING_HOST }}
+          STAGING_USER: ${{ vars.STAGING_USER }}
+          SIMULATE_DEP_DOWN: ${{ inputs.simulate_dep_down || 'false' }}
+          SIMULATE_LATENCY_MS: ${{ inputs.simulate_latency_ms || '0' }}
+          STARTUP_DELAY_SECONDS: ${{ inputs.startup_delay_seconds || '0' }}
+        run: |
+          ssh "${STAGING_USER}@${STAGING_HOST}" "mkdir -p /opt/ticketflow-l02/current /opt/ticketflow-l02/config /opt/ticketflow-l02/logs"
+          scp ./release-assets/release-manifest.json \
+              ./release-assets/docker-compose.deploy.yml \
+              ./release-assets/deploy-staging.sh \
+              "${STAGING_USER}@${STAGING_HOST}:/opt/ticketflow-l02/current/"
+          scp ./release-assets/staging.config.json \
+              "${STAGING_USER}@${STAGING_HOST}:/opt/ticketflow-l02/config/config.json"
+
+          ssh "${STAGING_USER}@${STAGING_HOST}" \
+            "chmod +x /opt/ticketflow-l02/current/deploy-staging.sh && \
+             SIMULATE_DEP_DOWN='${SIMULATE_DEP_DOWN}' \
+             SIMULATE_LATENCY_MS='${SIMULATE_LATENCY_MS}' \
+             STARTUP_DELAY_SECONDS='${STARTUP_DELAY_SECONDS}' \
+             DEPLOYED_BY='${{ github.actor }}' \
+             /opt/ticketflow-l02/current/deploy-staging.sh"
+
+      - name: Write deployment summary
+        if: always()
+        run: |
+          {
+            echo "### Deploy to Staging VPS"
+            echo "- **Release:** \`${{ steps.meta.outputs.release_tag }}\`"
+            echo "- **Target URL:** ${{ steps.meta.outputs.app_url }}"
+            echo "- **Warning:** Post-deployment verification gate is NOT implemented yet (Milestone 2 & 3 TODO)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # =========================================================================
+  # TODO (Milestones 2 & 3): Implement the `verify-staging` job below!
+  # Requirements:
+  # 1. `needs: deploy-staging`
+  # 2. `timeout-minutes: 10` (prevents runaway polling loops!)
+  # 3. Checkout repo (for scripts & tests/TicketFlow.E2E)
+  # 4. Run `deploy/scripts/wait-for-ready.sh` against `${{ needs.deploy-staging.outputs.app_url }}`
+  # 5. Run `deploy/scripts/check-metrics-baseline.sh` (warm-up + memory & p95 latency gate)
+  # 6. Setup .NET 10, build tests/TicketFlow.E2E, install Playwright Chromium browser
+  # 7. Run `dotnet test tests/TicketFlow.E2E/TicketFlow.E2E.csproj --logger "trx;LogFileName=e2e-results.trx"`
+  # 8. ALWAYS (`if: always()`) publish a Markdown test summary to `$GITHUB_STEP_SUMMARY`
+  # 9. On failure (`if: failure()`), upload `tests/TicketFlow.E2E/**/playwright-artifacts/**` as an artifact
+  # =========================================================================
