@@ -104,19 +104,92 @@ jobs:
             echo "### Deploy to Staging VPS"
             echo "- **Release:** \`${{ steps.meta.outputs.release_tag }}\`"
             echo "- **Target URL:** ${{ steps.meta.outputs.app_url }}"
-            echo "- **Warning:** Post-deployment verification gate is NOT implemented yet (Milestone 2 & 3 TODO)."
+            echo "- **Verification:** Executed in independent \`verify-staging\` job (readiness, metrics baseline, Playwright E2E)."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # =========================================================================
-  # TODO (Milestones 2 & 3): Implement the `verify-staging` job below!
-  # Requirements:
-  # 1. `needs: deploy-staging`
-  # 2. `timeout-minutes: 10` (prevents runaway polling loops!)
-  # 3. Checkout repo (for scripts & tests/TicketFlow.E2E)
-  # 4. Run `deploy/scripts/wait-for-ready.sh` against `${{ needs.deploy-staging.outputs.app_url }}`
-  # 5. Run `deploy/scripts/check-metrics-baseline.sh` (warm-up + memory & p95 latency gate)
-  # 6. Setup .NET 10, build tests/TicketFlow.E2E, install Playwright Chromium browser
-  # 7. Run `dotnet test tests/TicketFlow.E2E/TicketFlow.E2E.csproj --logger "trx;LogFileName=e2e-results.trx"`
-  # 8. ALWAYS (`if: always()`) publish a Markdown test summary to `$GITHUB_STEP_SUMMARY`
-  # 9. On failure (`if: failure()`), upload `tests/TicketFlow.E2E/**/playwright-artifacts/**` as an artifact
-  # =========================================================================
+  verify-staging:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source (scripts & E2E tests)
+        uses: actions/checkout@v4
+
+      - name: Gate 1 — Bounded Readiness Polling
+        run: |
+          chmod +x deploy/scripts/wait-for-ready.sh deploy/scripts/check-metrics-baseline.sh
+          ./deploy/scripts/wait-for-ready.sh "${{ needs.deploy-staging.outputs.app_url }}" 30 2
+
+      - name: Gate 2 — Warm-Up & Metrics Baseline
+        run: ./deploy/scripts/check-metrics-baseline.sh "${{ needs.deploy-staging.outputs.app_url }}" 500 300
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build E2E test project
+        run: dotnet build tests/TicketFlow.E2E/TicketFlow.E2E.csproj -c Release
+
+      - name: Install Playwright Chromium
+        run: pwsh tests/TicketFlow.E2E/bin/Release/net10.0/playwright.ps1 install --with-deps chromium
+
+      - name: Gate 3 — Run Playwright E2E Smoke Tests
+        env:
+          APP_URL: ${{ needs.deploy-staging.outputs.app_url }}
+        run: |
+          dotnet test tests/TicketFlow.E2E/TicketFlow.E2E.csproj -c Release --no-build \
+            --results-directory ./e2e-results \
+            --logger "trx;LogFileName=e2e-results.trx"
+
+      - name: Publish Verification & Playwright Summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
+          import xml.etree.ElementTree as ET
+
+          trx_path = "./e2e-results/e2e-results.trx"
+          print("### Post-Deployment Verification Gate — Playwright E2E Summary")
+          print(f"- **Target URL:** `${{ needs.deploy-staging.outputs.app_url }}`")
+          print(f"- **Release:** `${{ needs.deploy-staging.outputs.release_tag }}`")
+          print()
+
+          if not os.path.exists(trx_path):
+              print("> ⚠️ Playwright TRX results were not generated (an earlier verification gate failed and stopped this job).")
+              raise SystemExit(0)
+
+          tree = ET.parse(trx_path)
+          root = tree.getroot()
+          ns = {"t": root.tag.split("}")[0].strip("{")} if root.tag.startswith("{") else {}
+
+          counters = root.find(".//t:Counters", ns) if ns else root.find(".//Counters")
+          total = counters.attrib.get("total", "0") if counters is not None else "0"
+          passed = counters.attrib.get("passed", "0") if counters is not None else "0"
+          failed = counters.attrib.get("failed", "0") if counters is not None else "0"
+
+          print(f"| Total | Passed | Failed |")
+          print(f"|---|---|---|")
+          print(f"| `{total}` | `{passed}` | `{failed}` |")
+          print()
+          print("| Test Name | Outcome | Duration |")
+          print("|---|---|---|")
+
+          results = root.findall(".//t:UnitTestResult", ns) if ns else root.findall(".//UnitTestResult")
+          for res in results:
+              name = res.attrib.get("testName", "unknown").split(".")[-1]
+              outcome = res.attrib.get("outcome", "Unknown")
+              duration = res.attrib.get("duration", "n/a")
+              print(f"| `{name}` | `{outcome}` | `{duration}` |")
+          PY
+
+      - name: Upload Playwright Failure Artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-evidence
+          path: |
+            tests/TicketFlow.E2E/**/playwright-artifacts/**
+            ./e2e-results/**
+          retention-days: 7
+          if-no-files-found: ignore
