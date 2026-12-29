@@ -55,9 +55,11 @@ jobs:
       - name: Download immutable release assets via gh CLI
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           mkdir -p ./release-assets
           gh release download "${{ steps.meta.outputs.release_tag }}" \
+            --repo "${{ github.repository }}" \
             --dir ./release-assets \
             --clobber
           ls -la ./release-assets
